@@ -2424,6 +2424,7 @@ pub const Server = struct {
                     dec.maxChunkSize = self.cfg.maxBody;
                     var acc: std.ArrayList(u8) = .empty;
                     var raw: std.ArrayList(u8) = .empty;
+                    var chunkReadBuf: [maxHeadBytes]u8 = undefined;
                     raw.appendSlice(arena, headBuf[blk.end..filled]) catch return false;
                     conn.setReadTimeoutMs(self.cfg.timeouts.requestBody);
                     while (true) {
@@ -2449,9 +2450,9 @@ pub const Server = struct {
                             upgradeInitial = raw.items[0..pending];
                             break;
                         }
-                        const n = conn.read(headBuf[0..]) catch return false;
+                        const n = conn.read(&chunkReadBuf) catch return false;
                         if (n == 0) return false;
-                        raw.appendSlice(arena, headBuf[0..n]) catch return false;
+                        raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
                 },

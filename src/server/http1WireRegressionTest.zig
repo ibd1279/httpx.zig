@@ -936,6 +936,30 @@ test "HTTP/1 wire regression: clean EOF between keep-alive requests stays silent
     try expectCalls(&calls, 1);
 }
 
+test "HTTP/1 wire regression: clean EOF during an incomplete request head stays silent" {
+    const allocator = std.testing.allocator;
+    // A head that was never finished, and bytes that are not a request line.
+    const unfinished = [_][]const u8{ "GET /first HTTP/1.1\r\nHo", "not-http\r\n" };
+    for (unfinished) |request| {
+        var fixture = try TestServer.init(allocator, testConfig(1024));
+        defer fixture.deinit();
+        var calls = CallCounter.init(0);
+        try registerPipelineRoutes(&fixture.server, &calls);
+        try fixture.start();
+        var socket = try fixture.connect();
+        defer socket.close();
+        var wire = Wire.init(socket);
+
+        try socket.writeAll(request);
+        socket.shutdownWrite();
+        expectCleanClose(&wire, allocator) catch |err| {
+            std.debug.print("after sending unfinished head \"{s}\" and closing the write side\n", .{request});
+            return err;
+        };
+        try expectCalls(&calls, 0);
+    }
+}
+
 /// Route whose request hands the connection to `echoTakeover`.
 fn takeoverRoute(ctx: *Context) anyerror!Response {
     ctx.takeOver(.{ .handler = echoTakeover });

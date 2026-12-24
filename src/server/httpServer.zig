@@ -144,6 +144,14 @@ pub const StreamConn = union(enum) {
         };
     }
 
+    fn readBody(self: StreamConn, buf: []u8) anyerror!?usize {
+        const n = self.read(buf) catch |err| switch (err) {
+            error.TlsCloseNotify => return null,
+            else => return err,
+        };
+        return if (n == 0) null else n;
+    }
+
     pub fn peerAddress(self: StreamConn) []const u8 {
         return switch (self) {
             .plain => |p| p.peerAddress(),
@@ -2410,8 +2418,7 @@ pub const Server = struct {
                     while (have < fr.length) {
                         // Bounded window keeps behavior uniform across platforms.
                         const want = @min(4096, fr.length - have);
-                        const n = conn.read(body[have..][0..want]) catch return false;
-                        if (n == 0) return false;
+                        const n = (conn.readBody(body[have..][0..want]) catch return false) orelse return rejectBodyRead(conn);
                         have += n;
                     }
                     if (buffered > fr.length) {
@@ -2432,17 +2439,9 @@ pub const Server = struct {
                     while (true) {
                         _ = dec.decode(raw.items) catch |e| switch (e) {
                             error.Incomplete => 0,
-                            else => {
-                                if (dec.limitExceeded) {
-                                    _ = sendSimpleError(conn, 413, "payload too large") catch 0;
-                                }
-                                return false;
-                            },
+                            else => return rejectChunkFraming(conn, e, dec.limitExceeded),
                         };
-                        if (dec.limitExceeded) {
-                            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
-                            return false;
-                        }
+                        if (dec.limitExceeded) return rejectChunkFraming(conn, error.InvalidChunkSize, true);
                         acc.appendSlice(arena, raw.items[0..dec.decodedLen]) catch return false;
                         if (dec.rawConsumed > raw.items.len) return false;
                         const pending = raw.items.len - dec.rawConsumed;
@@ -2457,8 +2456,7 @@ pub const Server = struct {
                             upgradeInitial = raw.items[0..pending];
                             break;
                         }
-                        const n = conn.read(&chunkReadBuf) catch return false;
-                        if (n == 0) return false;
+                        const n = (conn.readBody(&chunkReadBuf) catch return false) orelse return rejectBodyRead(conn);
                         raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
@@ -2685,6 +2683,25 @@ pub const Server = struct {
         }) catch return 0;
         try conn.writeAll(out);
         return out.len;
+    }
+
+    fn rejectBodyRead(conn: StreamConn) bool {
+        _ = sendSimpleError(conn, 400, "incomplete request body") catch 0;
+        return false;
+    }
+
+    fn rejectChunkFraming(conn: StreamConn, err: parserMod.ParseError, limitExceeded: bool) bool {
+        if (limitExceeded) {
+            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+            return false;
+        }
+        switch (err) {
+            error.OutOfMemory, error.MissingTrailerAllocator => return false,
+            else => {
+                _ = sendSimpleError(conn, 400, "invalid chunked framing") catch 0;
+                return false;
+            },
+        }
     }
 };
 

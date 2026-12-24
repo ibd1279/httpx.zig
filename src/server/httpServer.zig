@@ -2268,10 +2268,15 @@ pub const Server = struct {
         h3.discardRequestStream(req.sid);
     }
     fn serveHttp1Connection(self: *Server, conn: StreamConn, isTlsConn: bool, initial: []const u8) !void {
+        var input: Http1Input = .{};
+        if (initial.len > input.buf.len) return error.Http1InputTooLarge;
+        @memcpy(input.buf[0..initial.len], initial);
+        input.len = initial.len;
+
         if (!self.cfg.keepAlive) {
             var arenaOne = std.heap.ArenaAllocator.init(self.allocator);
             defer arenaOne.deinit();
-            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), 0, true, initial, isTlsConn);
+            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), 0, true, &input, isTlsConn);
             return;
         }
         // Persistent connection: bounded request loop with per-request arena
@@ -2282,27 +2287,27 @@ pub const Server = struct {
         var servedN: usize = 0;
         while (servedN < self.cfg.maxRequestsPerConn) : (servedN += 1) {
             if (self.stopFlag.load(.acquire)) break;
+            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), servedN, false, &input, isTlsConn) catch return;
             _ = arena.reset(.retain_capacity);
-            const initBytes = if (servedN == 0) initial else "";
-            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), servedN, false, initBytes, isTlsConn) catch return;
             if (!wantMore) break;
         }
     }
 
+    const Http1Input = struct {
+        buf: [maxHeadBytes]u8 = undefined,
+        len: usize = 0,
+    };
+
     fn serveOneRequest(self: *Server, conn: StreamConn, arena: Allocator, idx: usize, forceClose: bool, isTlsConn: bool) !bool {
-        return self.serveOneRequestBuffered(conn, arena, idx, forceClose, "", isTlsConn);
+        var input: Http1Input = .{};
+        return self.serveOneRequestBuffered(conn, arena, idx, forceClose, &input, isTlsConn);
     }
 
-    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, requestIndex: usize, forceClose: bool, initial: []const u8, isTlsConn: bool) !bool {
+    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, requestIndex: usize, forceClose: bool, input: *Http1Input, isTlsConn: bool) !bool {
         const t0 = clock.monotonicMillis(self.io);
         self.metricsRegistry.recordRequest();
-        var headBuf: [maxHeadBytes]u8 = undefined;
-        var filled: usize = 0;
-        if (initial.len > 0) {
-            const take = @min(initial.len, headBuf.len);
-            @memcpy(headBuf[0..take], initial[0..take]);
-            filled = take;
-        }
+        const headBuf = &input.buf;
+        var filled = input.len;
         var headerDeadlineStarted = filled != 0;
         if (headerDeadlineStarted) {
             conn.setReadTimeoutMs(self.cfg.timeouts.headerRead);
@@ -2369,12 +2374,15 @@ pub const Server = struct {
         // Connection reuse decision (RFC 9112 Section 7): explicit "close" wins;
         // HTTP/1.0 defaults to close unless it requested keep-alive.
         const clientVersion: semanticsMod.Version = if (reqHead.minorVersion == 0) .http10 else .http11;
-        var clientClose = forceClose or !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
+        const clientClose = forceClose or !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
 
         // Body: Content-Length or chunked (both bounded by cfg.maxBody).
         var body: []u8 = "";
-        // Bytes read past the request body. Preserved for connection takeover.
-        var upgradeInitial: []const u8 = "";
+        // Bytes read past the request body. Preserved for connection takeover
+        // or carried into the next request after response serialization.
+        var pendingStart: usize = filled;
+        var pendingLen: usize = 0;
+        var chunkTail: std.ArrayList(u8) = .empty;
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
             // The server enforces its configured limit before allocation.
@@ -2410,7 +2418,6 @@ pub const Server = struct {
                     body = arena.alloc(u8, fr.length) catch return false;
                     // How many body bytes were already pulled in by the header reads.
                     const buffered = if (filled > blk.end) filled - blk.end else 0;
-                    if (buffered > fr.length) clientClose = true;
                     const take = @min(buffered, fr.length);
                     @memcpy(body[0..take], headBuf[blk.end..][0..take]);
                     var have: usize = take;
@@ -2422,7 +2429,8 @@ pub const Server = struct {
                         have += n;
                     }
                     if (buffered > fr.length) {
-                        upgradeInitial = headBuf[blk.end + fr.length ..][0 .. buffered - fr.length];
+                        pendingStart = blk.end + fr.length;
+                        pendingLen = buffered - fr.length;
                     }
                 },
                 .chunked => {
@@ -2449,11 +2457,10 @@ pub const Server = struct {
                         raw.items.len = pending;
 
                         if (dec.isDone()) {
-                            // The request body is complete; any bytes already
-                            // read beyond it are preserved for takeover and
-                            // otherwise force connection close.
-                            if (pending != 0) clientClose = true;
-                            upgradeInitial = raw.items[0..pending];
+                            // Chunk leftovers live outside the head until response
+                            // serialization and access logging have finished.
+                            pendingLen = pending;
+                            chunkTail.appendSlice(arena, raw.items[0..pending]) catch return false;
                             break;
                         }
                         const n = (conn.readBody(&chunkReadBuf) catch return false) orelse return rejectBodyRead(conn);
@@ -2524,6 +2531,10 @@ pub const Server = struct {
         if (ctx.upgrade) |upgradeRequest| {
             var transportConn = conn;
             const upgradeStream = transportConn.asStream();
+            const upgradeInitial = if (pendingLen != 0 and chunkTail.items.len != 0)
+                chunkTail.items
+            else
+                headBuf[pendingStart..][0..pendingLen];
             upgradeRequest.handler(&ctx, upgradeStream, upgradeInitial) catch {
                 self.metricsRegistry.recordError();
             };
@@ -2545,6 +2556,16 @@ pub const Server = struct {
         const durNs: u64 = @intCast(@max(0, (clock.monotonicMillis(self.io) -| t0) * 1_000_000));
         self.metricsRegistry.recordResponseFull(res.status, durNs, bytesOut);
         self.emitAccess(reqHead.method, reqHead.path, res.status, body.len, bytesOut, t0);
+        if (pendingLen > headBuf.len or (chunkTail.items.len == 0 and pendingStart > headBuf.len - pendingLen)) {
+            return false;
+        }
+        input.len = pendingLen;
+        if (closeAfterResponse) {
+            input.len = 0;
+        } else if (pendingLen != 0) {
+            const pending = if (chunkTail.items.len != 0) chunkTail.items else headBuf[pendingStart..][0..pendingLen];
+            @memmove(headBuf[0..pendingLen], pending);
+        }
         return !closeAfterResponse;
     }
 

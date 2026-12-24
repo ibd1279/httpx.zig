@@ -775,7 +775,9 @@ test "HTTP/1 wire regression: coalesced pipelined requests with content-length a
             "GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     );
 
-    const expectedBodies = [_][]const u8{ "/cl:hello", "/chunked:world", "/after:" };
+    // /cl and /chunked use the echo handler (path, colon, body); /after uses
+    // the path handler (path only).
+    const expectedBodies = [_][]const u8{ "/cl:hello", "/chunked:world", "/after" };
     for (expectedBodies, 1..) |expected, index| {
         try expectOrderedResponse(&wire, allocator, index, expectedBodies.len, false, 200, expected);
     }
@@ -1011,4 +1013,137 @@ test "HTTP/1 wire regression: connection takeover receives a coalesced first buf
     // The takeover handler has returned, so the server closes once.
     try expectCleanClose(&wire, allocator);
     try expectCalls(&calls, 1);
+}
+
+/// Completes a takeover exchange: reads the handler's announcement of the
+/// frame buffered with the request, sends a second frame, reads its echo,
+/// and requires the server to close cleanly afterwards.
+fn expectTakeoverExchange(wire: *Wire, socket: *tcp.Socket, allocator: Allocator, announced: []const u8) !void {
+    const first = try wire.readExact(allocator, announced.len);
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings(announced, first);
+    try socket.writeAll("SECOND");
+    const echoed = try wire.readExact(allocator, "SECOND".len);
+    defer allocator.free(echoed);
+    try std.testing.expectEqualStrings("SECOND", echoed);
+    try expectCleanClose(wire, allocator);
+}
+
+/// Path handler whose response asks the server to close the connection.
+fn closingPathHandler(ctx: *Context) anyerror!Response {
+    try countCall(ctx);
+    return .{
+        .body = ctx.path,
+        .contentType = "text/plain",
+        .headers = &.{.{ .name = "Connection", .value = "close" }},
+    };
+}
+
+test "HTTP/1 wire regression: connection takeover after a content-length body receives the coalesced frame" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try fixture.server.router.post("/upgrade", takeoverRoute, .{ .userData = &calls });
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+
+    // The 5-byte body and the first frame of the taken-over protocol are
+    // read together with the request head.
+    try socket.writeAll("POST /upgrade HTTP/1.1\r\nHost: x\r\nX-Probe: coalesced\r\nContent-Length: 5\r\n\r\nhello" ++ "FRAME");
+    try expectTakeoverExchange(&wire, &socket, allocator, "[5]FRAME");
+    try expectCalls(&calls, 1);
+}
+
+test "HTTP/1 wire regression: connection takeover after a fragmented chunked body receives the tail" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try fixture.server.router.post("/upgrade", takeoverRoute, .{ .userData = &calls });
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+
+    try socket.writeAll("POST /upgrade HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n");
+    {
+        const interim = try wire.readOneResponse(allocator, false);
+        defer interim.deinit(allocator);
+        try expectResponseStatus(interim, 100);
+    }
+    // The chunks, the terminating chunk and the first frame arrive together
+    // in a later read.
+    try socket.writeAll("5\r\nhello\r\n0\r\n\r\n" ++ "FRAME1");
+    try expectTakeoverExchange(&wire, &socket, allocator, "[6]FRAME1");
+    try expectCalls(&calls, 1);
+}
+
+test "HTTP/1 wire regression: the per-connection request limit stops with pending input and one response" {
+    const allocator = std.testing.allocator;
+    var config = testConfig(1024);
+    config.maxRequestsPerConn = 1;
+    var fixture = try TestServer.init(allocator, config);
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try registerPipelineRoutes(&fixture.server, &calls);
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+
+    try socket.writeAll("GET /first " ++ paddedHead ++ "GET /second " ++ paddedHead);
+    try expectOrderedResponse(&wire, allocator, 1, 1, false, 200, "/first");
+    try expectCleanClose(&wire, allocator);
+    try expectCalls(&calls, 1);
+}
+
+test "HTTP/1 wire regression: a response that requests connection close discards a pipelined tail" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try fixture.server.router.get("/closing", closingPathHandler, .{ .userData = &calls });
+    try fixture.server.router.get("/second", countedPath, .{ .userData = &calls });
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+
+    try socket.writeAll("GET /closing " ++ paddedHead ++ "GET /second " ++ paddedHead);
+    try expectOrderedResponse(&wire, allocator, 1, 1, false, 200, "/closing");
+    try expectCleanClose(&wire, allocator);
+    try expectCalls(&calls, 1);
+}
+
+test "HTTP/1 wire regression: a pipeline larger than the head buffer is answered in order" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try registerPipelineRoutes(&fixture.server, &calls);
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+
+    // 801 requests of 52 or 53 bytes: about 41 KiB, more than the 32 KiB head
+    // buffer, sent in one write.
+    const many = 800;
+    var pipeline: std.ArrayList(u8) = .empty;
+    defer pipeline.deinit(allocator);
+    for (0..many) |_| try pipeline.appendSlice(allocator, "GET /first " ++ paddedHead);
+    try pipeline.appendSlice(allocator, "GET /second " ++ closeHead);
+    try std.testing.expect(pipeline.items.len > httpServer.maxHeadBytes);
+    try socket.writeAll(pipeline.items);
+
+    const total = many + 1;
+    for (0..many) |i| {
+        try expectOrderedResponse(&wire, allocator, i + 1, total, false, 200, "/first");
+    }
+    try expectOrderedResponse(&wire, allocator, total, total, false, 200, "/second");
+    try expectCleanClose(&wire, allocator);
+    try expectCalls(&calls, total);
 }

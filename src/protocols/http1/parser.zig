@@ -445,6 +445,8 @@ pub const ChunkedDecoder = struct {
     sizeDigits: usize = 0,
 
     maxChunkSize: u64 = DEFAULT_MAX_BODY_BYTES,
+    /// Set when a syntactically valid chunk size exceeds the configured body limit.
+    limitExceeded: bool = false,
 
     /// Total bytes of raw chunk overhead (framing/CRLF/extensions).
     totalOverhead: u64 = 0,
@@ -632,7 +634,7 @@ pub const ChunkedDecoder = struct {
             self.sizeDigits += 1;
         }
         if (self.sizeDigits > 16) {
-            // Saturate so endSizeLine rejects via maxChunkSize.
+            // Preserve the sentinel while endSizeLine rejects the digit count.
             self.sizeAcc = std.math.maxInt(u64);
             return;
         }
@@ -648,13 +650,20 @@ pub const ChunkedDecoder = struct {
 
     fn endSizeLine(self: *ChunkedDecoder) ParseError!void {
         if (self.sizeDigits == 0) return ParseError.InvalidChunkSize;
-        if (self.sizeAcc > self.maxChunkSize) return ParseError.InvalidChunkSize;
+        if (self.sizeDigits > 16) return ParseError.InvalidChunkSize;
+        if (self.sizeAcc > self.maxChunkSize) {
+            self.limitExceeded = true;
+            return ParseError.InvalidChunkSize;
+        }
         // The limit applies to the decoded message, not each individual
         // chunk. Per-chunk checks alone let an attacker stream an unbounded
         // number of individually small chunks and exhaust memory downstream.
         const projectedTotal = std.math.add(u64, self.totalDecoded, self.sizeAcc) catch
             return ParseError.InvalidChunkSize;
-        if (projectedTotal > self.maxChunkSize) return ParseError.InvalidChunkSize;
+        if (projectedTotal > self.maxChunkSize) {
+            self.limitExceeded = true;
+            return ParseError.InvalidChunkSize;
+        }
         if (self.sizeAcc == 0) {
             self.state = .trailer;
         } else {
@@ -989,6 +998,70 @@ test "chunked decoder enforces cumulative decoded body limit" {
     var dec = ChunkedDecoder.init(.{});
     dec.maxChunkSize = 3;
     try std.testing.expectError(ParseError.InvalidChunkSize, dec.decode(buf[0..input.len]));
+}
+
+// `limitExceeded` must be set for real limit overflows only, so callers can
+// tell "too large" from "malformed" while the decoder keeps returning its
+// single InvalidChunkSize error.
+test "chunked decoder marks only real limit overflows with limitExceeded" {
+    const limit: u64 = 8;
+
+    // One chunk larger than the limit.
+    {
+        const input = "9\r\n123456789\r\n0\r\n\r\n";
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..input.len], input);
+        var dec = ChunkedDecoder.init(.{});
+        dec.maxChunkSize = limit;
+        try std.testing.expectError(ParseError.InvalidChunkSize, dec.decode(buf[0..input.len]));
+        try std.testing.expect(dec.limitExceeded);
+    }
+
+    // Chunks that each fit but exceed the limit together.
+    {
+        const input = "5\r\naaaaa\r\n5\r\nbbbbb\r\n0\r\n\r\n";
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..input.len], input);
+        var dec = ChunkedDecoder.init(.{});
+        dec.maxChunkSize = limit;
+        try std.testing.expectError(ParseError.InvalidChunkSize, dec.decode(buf[0..input.len]));
+        try std.testing.expect(dec.limitExceeded);
+    }
+
+    // Exactly at the limit decodes to completion.
+    {
+        const input = "4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n";
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..input.len], input);
+        var dec = ChunkedDecoder.init(.{});
+        dec.maxChunkSize = limit;
+        _ = try dec.decode(buf[0..input.len]);
+        try std.testing.expect(!dec.limitExceeded);
+        try std.testing.expect(dec.isDone());
+        try std.testing.expectEqual(limit, dec.totalDecoded);
+    }
+
+    // More size digits than any valid chunk size: malformed, not too large.
+    {
+        const input = "10000000000000000\r\n";
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..input.len], input);
+        var dec = ChunkedDecoder.init(.{});
+        dec.maxChunkSize = limit;
+        try std.testing.expectError(ParseError.InvalidChunkSize, dec.decode(buf[0..input.len]));
+        try std.testing.expect(!dec.limitExceeded);
+    }
+
+    // A bad CRLF after a chunk that fits the limit: malformed, not too large.
+    {
+        const input = "5\r\nhelloXX";
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..input.len], input);
+        var dec = ChunkedDecoder.init(.{});
+        dec.maxChunkSize = limit;
+        try std.testing.expectError(ParseError.InvalidChunkSize, dec.decode(buf[0..input.len]));
+        try std.testing.expect(!dec.limitExceeded);
+    }
 }
 
 test "chunked decoder rejects bare LF unless explicitly enabled" {

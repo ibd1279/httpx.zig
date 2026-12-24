@@ -1087,8 +1087,7 @@ const Http1StreamState = struct {
                         _ = self.chunkDecoder.decode(self.wire.items) catch |err| switch (err) {
                             error.Incomplete => {},
                             error.InvalidChunkSize => {
-                                const projected = std.math.add(u64, self.chunkDecoder.totalDecoded, self.chunkDecoder.sizeAcc) catch std.math.maxInt(u64);
-                                if (projected > self.maxBodySize) return Error.ResponseTooLarge;
+                                if (self.chunkDecoder.limitExceeded) return Error.ResponseTooLarge;
                                 return Error.MalformedResponse;
                             },
                             else => return Error.MalformedResponse,
@@ -3888,6 +3887,88 @@ test "requestStream enforces maxResponseSize for Content-Length bodies" {
 
     thread.join();
     joined = true;
+}
+
+/// Streams one chunked response served by a scripted loopback listener and
+/// reads it to the end with a response limit of 8. Returns the number of body
+/// bytes read into `out`, or the reader's error. Thread startup can also fail.
+fn drainScriptedChunked(a: Allocator, io: std.Io, l: *tcp.Listener, wire: []const u8, out: []u8) anyerror!usize {
+    const ServerWorker = struct {
+        fn run(listener: *tcp.Listener, io_: std.Io, response: []const u8) void {
+            var conn = listener.accept(io_) catch return;
+            defer conn.close();
+            var reqBuf: [256]u8 = undefined;
+            _ = conn.read(&reqBuf) catch {};
+            conn.writeAll(response) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, ServerWorker.run, .{ l, io, wire });
+    defer {
+        releaseAcceptor(l, io);
+        thread.join();
+    }
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/stream-chunked-limit", .{l.localPort()});
+    defer a.free(url);
+    var resp = try requestStream(a, io, .{
+        .method = .GET,
+        .url = url,
+        .maxResponseSize = 8,
+    });
+    defer resp.deinit();
+    var total: usize = 0;
+    while (total < out.len) {
+        const n = try resp.read(out[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+test "requestStream separates chunked limit overflow from malformed chunked framing" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var out: [64]u8 = undefined;
+
+    // A bad CRLF after a chunk that fits the limit is malformed framing.
+    // The previous heuristic re-added the previous chunk's size and reported
+    // this as too large.
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        try std.testing.expectError(Error.MalformedResponse, drainScriptedChunked(a, ctx.io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhelloXX", &out));
+    }
+
+    // One chunk larger than the limit.
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        try std.testing.expectError(Error.ResponseTooLarge, drainScriptedChunked(a, ctx.io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", &out));
+    }
+
+    // Chunks that each fit but exceed the limit together.
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        try std.testing.expectError(Error.ResponseTooLarge, drainScriptedChunked(a, ctx.io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\naaaaa\r\n5\r\nbbbbb\r\n0\r\n\r\n", &out));
+    }
+
+    // A size line with more digits than any valid chunk size is malformed.
+    // The previous heuristic reported this as too large; that was wrong.
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        try std.testing.expectError(Error.MalformedResponse, drainScriptedChunked(a, ctx.io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10000000000000000\r\n", &out));
+    }
+
+    // Exactly at the limit is accepted in full.
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        const total = try drainScriptedChunked(a, ctx.io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n0\r\n\r\n", &out);
+        try std.testing.expectEqual(@as(usize, 8), total);
+        try std.testing.expectEqualStrings("12345678", out[0..total]);
+    }
 }
 
 test "requestStream Chunked transfer encoding reads body incrementally into small chunks" {

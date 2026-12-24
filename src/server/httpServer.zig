@@ -2369,10 +2369,16 @@ pub const Server = struct {
         var upgradeInitial: []const u8 = "";
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
+            // The server enforces its configured limit before allocation.
+            .maxBody = std.math.maxInt(usize),
         }) catch {
             _ = sendSimpleError(conn, 400, "invalid message framing") catch 0;
             return false;
         };
+        if (framing.length > self.cfg.maxBody) {
+            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+            return false;
+        }
         var hasExpect = false;
         for (fields[0..blk.count]) |field| {
             if (std.ascii.eqlIgnoreCase(field.name, "expect")) {
@@ -2393,10 +2399,6 @@ pub const Server = struct {
             const fr = framing;
             switch (fr.framing) {
                 .none, .contentLength => {
-                    if (fr.length > self.cfg.maxBody) {
-                        _ = sendSimpleError(conn, 413, "payload too large") catch 0;
-                        return false;
-                    }
                     body = arena.alloc(u8, fr.length) catch return false;
                     // How many body bytes were already pulled in by the header reads.
                     const buffered = if (filled > blk.end) filled - blk.end else 0;
@@ -2430,9 +2432,14 @@ pub const Server = struct {
                     while (true) {
                         _ = dec.decode(raw.items) catch |e| switch (e) {
                             error.Incomplete => 0,
-                            else => return false,
+                            else => {
+                                if (dec.limitExceeded) {
+                                    _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+                                }
+                                return false;
+                            },
                         };
-                        if (dec.totalDecoded > self.cfg.maxBody) {
+                        if (dec.limitExceeded) {
                             _ = sendSimpleError(conn, 413, "payload too large") catch 0;
                             return false;
                         }

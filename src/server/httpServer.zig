@@ -2307,7 +2307,8 @@ pub const Server = struct {
         const t0 = clock.monotonicMillis(self.io);
         self.metricsRegistry.recordRequest();
         const headBuf = &input.buf;
-        var filled = input.len;
+        const carried = input.len;
+        var filled = carried;
         var headerDeadlineStarted = filled != 0;
         if (headerDeadlineStarted) {
             conn.setReadTimeoutMs(self.cfg.timeouts.headerRead);
@@ -2337,7 +2338,7 @@ pub const Server = struct {
                 conn.setReadTimeoutMs(self.cfg.timeouts.headerRead);
             }
         }
-        self.metricsRegistry.recordBytesIn(filled);
+        self.metricsRegistry.recordBytesIn(if (requestIndex == 0) filled else filled - carried);
 
         const parserOpts: parserMod.Options = .{ .allowLfLineEndings = allowLf };
         const reqHead = parserMod.parseRequestHead(headBuf[0..filled], parserOpts) catch {

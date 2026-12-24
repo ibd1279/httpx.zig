@@ -1147,3 +1147,61 @@ test "HTTP/1 wire regression: a pipeline larger than the head buffer is answered
     try expectCleanClose(&wire, allocator);
     try expectCalls(&calls, total);
 }
+
+/// Requires the server's bytes-in counter to have grown by exactly the bytes
+/// one connection sent. A byte is counted when it is read from the socket;
+/// input carried from one request to the next was already counted.
+fn expectBytesCountedOnce(server: *const Server, initial: u64, sent: usize, label: []const u8) !void {
+    const counted = server.metricsSnapshot().bytesIn - initial;
+    if (counted != sent) {
+        std.debug.print("{s}: expected bytes in to grow by {d} (the bytes sent), grew by {d}\n", .{ label, sent, counted });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "HTTP/1 wire regression: bytes in counts each pipelined request byte once" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try registerPipelineRoutes(&fixture.server, &calls);
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+    const initial = fixture.server.metricsSnapshot().bytesIn;
+
+    // Both heads are longer than 32 bytes, so the second request is read
+    // together with the first and carried to the next request.
+    const pipeline = "GET /first " ++ paddedHead ++ "GET /second " ++ closeHead;
+    try socket.writeAll(pipeline);
+    try expectOrderedResponse(&wire, allocator, 1, 2, false, 200, "/first");
+    try expectOrderedResponse(&wire, allocator, 2, 2, false, 200, "/second");
+    try expectCleanClose(&wire, allocator);
+    try expectCalls(&calls, 2);
+    try expectBytesCountedOnce(&fixture.server, initial, pipeline.len, "two pipelined requests in one write");
+}
+
+test "HTTP/1 wire regression: bytes in counts sequentially sent requests once each" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestServer.init(allocator, testConfig(1024));
+    defer fixture.deinit();
+    var calls = CallCounter.init(0);
+    try registerPipelineRoutes(&fixture.server, &calls);
+    try fixture.start();
+    var socket = try fixture.connect();
+    defer socket.close();
+    var wire = Wire.init(socket);
+    const initial = fixture.server.metricsSnapshot().bytesIn;
+
+    // Sent one at a time, each request is read on its own, with nothing carried.
+    const first = "GET /first " ++ paddedHead;
+    try socket.writeAll(first);
+    try expectOrderedResponse(&wire, allocator, 1, 2, false, 200, "/first");
+    const second = "GET /second " ++ closeHead;
+    try socket.writeAll(second);
+    try expectOrderedResponse(&wire, allocator, 2, 2, false, 200, "/second");
+    try expectCleanClose(&wire, allocator);
+    try expectCalls(&calls, 2);
+    try expectBytesCountedOnce(&fixture.server, initial, first.len + second.len, "two sequential requests");
+}

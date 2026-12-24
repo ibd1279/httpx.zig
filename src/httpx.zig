@@ -664,6 +664,7 @@ test {
     _ = protocols.ftp.Client;
     _ = protocols.ftp.Server;
     _ = server.Server;
+    _ = @import("server/http1WireRegressionTest.zig");
     _ = @import("client/cookies/cookieJar.zig");
     _ = @import("client/pool/connectionPool.zig");
     _ = @import("client/httpClient.zig");

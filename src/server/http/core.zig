@@ -276,6 +276,16 @@ pub const StreamConn = union(enum) {
             .tls => |t| t.read(buf),
         };
     }
+    /// Reads request body bytes. Returns null on a clean end of stream
+    /// (peer FIN or TLS close_notify) so the caller can reject the
+    /// truncated body.
+    pub fn readBody(self: StreamConn, buf: []u8) anyerror!?usize {
+        const n = self.read(buf) catch |err| switch (err) {
+            error.TlsCloseNotify => return null,
+            else => return err,
+        };
+        return if (n == 0) null else n;
+    }
     /// Writes all bytes from `bytes`.
     pub fn writeAll(self: StreamConn, bytes: []const u8) anyerror!void {
         return switch (self) {
@@ -3020,8 +3030,10 @@ pub const Server = struct {
                         while (have < fr.length) {
                             // Bounded window keeps behavior uniform across platforms.
                             const want = @min(4096, fr.length - have);
-                            const n = conn.read(body[have..][0..want]) catch return false;
-                            if (n == 0) return false;
+                            const n = (conn.readBody(body[have..][0..want]) catch return false) orelse {
+                                _ = sendSimpleError(conn, 400, "incomplete request body") catch 0;
+                                return false;
+                            };
                             have += n;
                         }
                     }
@@ -3088,8 +3100,10 @@ pub const Server = struct {
                             _ = sendSimpleError(conn, 413, "payload too large") catch 0;
                             return false;
                         }
-                        const n = conn.read(chunkReadBuf[0..]) catch return false;
-                        if (n == 0) return false;
+                        const n = (conn.readBody(chunkReadBuf[0..]) catch return false) orelse {
+                            _ = sendSimpleError(conn, 400, "incomplete request body") catch 0;
+                            return false;
+                        };
                         raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;

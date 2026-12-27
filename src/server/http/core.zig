@@ -2816,7 +2816,8 @@ pub const Server = struct {
         if (!self.cfg.keepAlive) {
             var arenaOne = std.heap.ArenaAllocator.init(self.allocator);
             defer arenaOne.deinit();
-            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), &headBuf, 0, true, initial, isTlsConn, &batch);
+            var carried: []const u8 = initial;
+            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), &headBuf, 0, true, &carried, isTlsConn, &batch);
             return;
         }
         // Persistent connection: bounded request loop with per-request arena
@@ -2832,11 +2833,11 @@ pub const Server = struct {
         }
 
         var servedN: usize = if (task) |t| t.servedN else 0;
+        var carried: []const u8 = initial;
         while (servedN < self.cfg.maxRequestsPerConn) : (servedN += 1) {
             if (self.stopFlag.load(.acquire)) break;
             _ = arena.reset(.retain_capacity);
-            const initBytes = if (servedN == 0) initial else "";
-            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), &headBuf, servedN, false, initBytes, isTlsConn, &batch) catch return;
+            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), &headBuf, servedN, false, &carried, isTlsConn, &batch) catch return;
             if (batch.requests >= 64) batch.flush(&self.metricsRegistry);
             if (!wantMore) break;
             // Stage B: park genuinely idle keep-alive connections in the
@@ -2848,7 +2849,10 @@ pub const Server = struct {
                 if (pollerOpt) |poller| {
                     if (servedN + 1 < self.cfg.maxRequestsPerConn and !self.stopFlag.load(.acquire)) {
                         const hasTlsLeftover = if (t.tlsConn) |tc| tc.leftoverLen > 0 else false;
-                        if (!hasTlsLeftover) {
+                        // Carried pipelined bytes are a complete or partial
+                        // request already in hand: the socket is idle, so
+                        // parking would stall the pipeline.
+                        if (!hasTlsLeftover and carried.len == 0) {
                             const waitMs: i32 = if (poller.parkedCount() < 16) 1 else 0;
                             if (!t.socket.pollReadable(waitMs)) {
                                 const deadline = clock.monotonicMillis(self.io) + @as(i64, @intCast(self.cfg.timeouts.keepAliveIdle));
@@ -2869,16 +2873,21 @@ pub const Server = struct {
         var headBuf: [maxHeadBytes]u8 = undefined;
         var batch: metricsMod.Registry.Batch = .{};
         defer batch.flush(&self.metricsRegistry);
-        return self.serveOneRequestBuffered(conn, arena, &headBuf, idx, forceClose, "", isTlsConn, &batch);
+        var carried: []const u8 = "";
+        return self.serveOneRequestBuffered(conn, arena, &headBuf, idx, forceClose, &carried, isTlsConn, &batch);
     }
 
-    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, headBuf: *[maxHeadBytes]u8, requestIndex: usize, forceClose: bool, initial: []const u8, isTlsConn: bool, batch: *metricsMod.Registry.Batch) !bool {
+    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, headBuf: *[maxHeadBytes]u8, requestIndex: usize, forceClose: bool, carried: *[]const u8, isTlsConn: bool, batch: *metricsMod.Registry.Batch) !bool {
         const startTs = std.Io.Clock.Timestamp.now(self.io, .awake);
         const startNs: i64 = @intCast(startTs.raw.nanoseconds);
+        const initial = carried.*;
+        carried.* = "";
         var filled: usize = 0;
         if (initial.len > 0) {
             const take = @min(initial.len, headBuf.len);
-            @memcpy(headBuf[0..take], initial[0..take]);
+            if (initial.ptr != headBuf.ptr) {
+                std.mem.copyForwards(u8, headBuf[0..take], initial[0..take]);
+            }
             filled = take;
         }
         var headerDeadlineStarted = filled != 0;
@@ -2917,7 +2926,9 @@ pub const Server = struct {
                 }
             }
         }
-        batch.bytesIn += filled;
+        // Pipelined bytes were already counted with the request that first
+        // read them, so only request 0 counts its carried prefix.
+        batch.bytesIn += if (requestIndex == 0) filled else filled - initial.len;
 
         const parserOpts: parserMod.Options = .{ .allowLfLineEndings = allowLf };
         const reqHead = parserMod.parseRequestHead(headBuf[0..filled], parserOpts) catch {
@@ -2977,14 +2988,15 @@ pub const Server = struct {
         // Connection reuse decision (RFC 9112 Section 7): explicit "close" wins;
         // HTTP/1.0 defaults to close unless it requested keep-alive.
         const clientVersion: semanticsMod.Version = if (reqHead.minorVersion == 0) .http10 else .http11;
-        var clientClose = forceClose or !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
+        const clientClose = forceClose or !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
 
         // Body: Content-Length or chunked (both bounded by cfg.maxBody).
         var body: []u8 = "";
         var parsedTrailers: std.ArrayList(parserMod.Field) = .empty;
         var requestTrailers: std.ArrayList(routerMod.Header) = .empty;
-        // Bytes read past the request body. Preserved for connection takeover.
-        var upgradeInitial: []const u8 = "";
+        // Bytes read past the request body. Preserved for connection takeover
+        // or carried into the next request on this connection.
+        var leftover: []const u8 = "";
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
             // Defer Content-Length enforcement to cfg.maxBody below so values
@@ -3015,7 +3027,6 @@ pub const Server = struct {
                     }
                     // How many body bytes were already pulled in by the header reads.
                     const buffered = if (filled > blk.end) filled - blk.end else 0;
-                    if (buffered > fr.length) clientClose = true;
                     if (fr.length == 0) {
                         body = "";
                     } else if (buffered >= fr.length) {
@@ -3038,7 +3049,7 @@ pub const Server = struct {
                         }
                     }
                     if (buffered > fr.length) {
-                        upgradeInitial = headBuf[blk.end + fr.length ..][0 .. buffered - fr.length];
+                        leftover = headBuf[blk.end + fr.length ..][0 .. buffered - fr.length];
                     }
                 },
                 .chunked => {
@@ -3088,11 +3099,10 @@ pub const Server = struct {
                         raw.items.len = pending;
 
                         if (dec.isDone()) {
-                            // The request body is complete; any bytes already
-                            // read beyond it are preserved for takeover and
-                            // otherwise force connection close.
-                            if (pending != 0) clientClose = true;
-                            upgradeInitial = raw.items[0..pending];
+                            // Bytes already read beyond this request's body
+                            // are carried into the next request on this
+                            // connection or handed to a takeover handler.
+                            leftover = raw.items[0..pending];
                             break;
                         }
                         const maxRaw = std.math.add(usize, self.cfg.maxBody, 64 * 1024) catch std.math.maxInt(usize);
@@ -3167,7 +3177,7 @@ pub const Server = struct {
         if (ctx.upgrade) |upgradeRequest| {
             var transportConn = conn;
             const upgradeStream = transportConn.asStream();
-            upgradeRequest.handler(&ctx, upgradeStream, upgradeInitial) catch {
+            upgradeRequest.handler(&ctx, upgradeStream, leftover) catch {
                 // Return with `metricsPending` still set so the deferred
                 // abort counts one error and releases one active request.
                 return false;
@@ -3209,7 +3219,18 @@ pub const Server = struct {
                 .bytesOut = bytesOut,
             });
         }
-        return !closeAfterResponse;
+        if (closeAfterResponse) return false;
+        // Bytes read past this request's body (a pipelined follow-up request
+        // or a takeover tail) are compacted to the front of the shared head
+        // buffer and carried into the next request on this connection.
+        if (leftover.len > 0) {
+            if (leftover.len > headBuf.len) return false;
+            if (leftover.ptr != headBuf.ptr) {
+                std.mem.copyForwards(u8, headBuf[0..leftover.len], leftover);
+            }
+            carried.* = headBuf[0..leftover.len];
+        }
+        return true;
     }
 
     /// Elapsed monotonic nanoseconds since `startNs`, clamped at zero.

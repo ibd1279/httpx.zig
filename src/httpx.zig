@@ -898,6 +898,7 @@ test {
     _ = @import("client/ftp.zig");
     _ = @import("server/ftp.zig");
     _ = @import("server/http/root.zig");
+    _ = @import("server/http1WireRegressionTest.zig");
     _ = @import("client/cookies.zig");
     _ = @import("client/pool.zig");
     _ = @import("client/cache.zig");
